@@ -64,6 +64,10 @@ go build -o test-output ./cmd/server && rm test-output # Verify compile (REQUIRE
 
 ## Fork delivery
 
+This fork is deployed by Fleet (HP primary, MSI and Mac fallbacks). Before changing
+auth, hot reload, `claude-header-defaults`, account prefixes or error statuses, read
+[`docs/fleet.md`](docs/fleet.md).
+
 For proxy changes in this fork, validation authorizes committing the scoped changes
 and pushing them to `origin/main` without another confirmation. Integrate work from
 feature or maintenance branches into `main`, preserving unrelated work. Run the
