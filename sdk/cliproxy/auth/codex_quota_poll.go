@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"net/http"
 	"strconv"
@@ -17,7 +18,7 @@ const (
 
 // This loop shares the auth-refresh lifecycle, but only performs read-only usage
 // GETs with existing access tokens. It never logs in, refreshes OAuth, redeems
-// credits, persists credentials, or changes cooldown/affinity state.
+// credits, or persists credentials. A confirmed quota recovery clears stale cooldowns.
 func (m *Manager) runCodexQuotaPolling(ctx context.Context) {
 	ticker := time.NewTicker(codexQuotaPollInterval)
 	defer ticker.Stop()
@@ -127,12 +128,18 @@ func (m *Manager) pollCodexQuotas(ctx context.Context) []<-chan struct{} {
 			m.mu.Lock()
 			current := m.auths[a.ID]
 			publishedAt := time.Now()
-			// A removed/replaced/refreshed credential or a newer response wins. Only
-			// observation fields are changed, never availability or generation state.
+			// A removed/replaced/refreshed credential or a newer response wins.
 			if probeCtx.Err() == nil && selectorUsesResetOrder(m.selector) && codexQuotaPollEligible(current, publishedAt) && current.RegistrationEpoch == a.RegistrationEpoch && current.Generation == a.Generation && (!current.Quota.ObservedAt.After(observedAt) || current.Quota.ObservedAt.After(publishedAt)) {
 				current.Quota.ObserveResponseHeadersForProvider("codex", headers, observedAt)
 			}
 			m.mu.Unlock()
+			if probeCtx.Err() == nil && usage.recovered() {
+				_, _, _ = m.resetQuotaIf(WithSkipPersist(ctx), a.ID, func(current *Auth) bool {
+					return ctx.Err() == nil && probeCtx.Err() == nil && selectorUsesResetOrder(m.selector) && codexQuotaPollEligible(current, time.Now()) &&
+						current.RegistrationEpoch == a.RegistrationEpoch && current.Generation == a.Generation &&
+						current.Quota.ObservedAt.Equal(observedAt) && codexOnlyQuotaFailure(current)
+				})
+			}
 		}(a)
 	}
 	return completions
@@ -181,4 +188,61 @@ func (u codexPollingUsage) headers() http.Header {
 		}
 	}
 	return headers
+}
+
+// recovered requires an explicit, internally consistent subscription quota response.
+func (u codexPollingUsage) recovered() bool {
+	r := u.RateLimit
+	if r == nil || r.Allowed == nil || !*r.Allowed || r.LimitReached == nil || *r.LimitReached {
+		return false
+	}
+	for _, w := range []*codexPollingWindow{r.Primary, r.Secondary} {
+		if w != nil && (w.UsedPercent == nil || math.IsNaN(*w.UsedPercent) || math.IsInf(*w.UsedPercent, 0) || *w.UsedPercent < 0 || *w.UsedPercent >= 100 || ((w.ResetAt == nil || *w.ResetAt <= 0) && (w.ResetAfter == nil || *w.ResetAfter < 0))) {
+			return false
+		}
+	}
+	return r.Primary != nil || r.Secondary != nil
+}
+
+// A subscription probe cannot repair authentication, transport, or model errors.
+func codexOnlyQuotaFailure(a *Auth) bool {
+	if !a.Quota.Exceeded || (a.Quota.Reason != "credential_quota" && a.Quota.Reason != "quota") {
+		return false
+	}
+	if a.LastError != nil && !codexSubscriptionQuotaError(a.LastError) {
+		return false
+	}
+	for _, state := range a.ModelStates {
+		if state == nil {
+			continue
+		}
+		if state.Quota.Exceeded && state.Quota.Reason != "quota" && state.Quota.Reason != "credential_quota" {
+			return false
+		}
+		if state.LastError != nil && !codexSubscriptionQuotaError(state.LastError) {
+			return false
+		}
+		if (state.Unavailable || !state.NextRetryAfter.IsZero() || state.Status == StatusError) && !state.Quota.Exceeded {
+			return false
+		}
+	}
+	return true
+}
+
+// Subscription windows are the only scopes proven recovered by the usage probe.
+func codexSubscriptionQuotaError(err *Error) bool {
+	if err.HTTPStatus != http.StatusTooManyRequests {
+		return false
+	}
+	var body struct {
+		Error struct {
+			Type      string `json:"type"`
+			Window    int    `json:"limit_window_minutes"`
+			LimitName string `json:"limit_name"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(err.Message), &body) != nil {
+		return false
+	}
+	return body.Error.Type == "usage_limit_reached" && body.Error.LimitName == "" && (body.Error.Window == 300 || body.Error.Window == 10080)
 }
