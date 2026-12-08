@@ -14,9 +14,15 @@ here can be checked against the deployment.
 | Fallback 1 | MSI | Tailscale IP `:8318` | `~/.config/fleet/msi-fallback/config.json` | access-only copies (no `refresh_token`) |
 | Fallback 2 | Mac | `127.0.0.1:8318`, exposed to the tailnet with Tailscale Serve | `~/.config/fleet/fallback/proxy.json` | access-only copies |
 
-HP runs the build from `fix/hp-quota-recovery`, installed under
-`~/.local/share/cli-proxy-api/releases/<release>/cli-proxy-api`. MSI runs a copy of
-the same HP binary. Clients never call these proxies directly from Claude Code:
+HP runs a build of `main`, installed under
+`~/.local/share/cli-proxy-api/releases/main-<short-sha>/cli-proxy-api` and selected by
+the systemd drop-in `99-fork-release.conf`; the release directory holds a `COMMIT`
+file. MSI still runs a copy of the previous HP binary, which only serves the v0
+management API.
+
+The HP management panel is built from `main` of
+`G33KM44N38/Cli-Proxy-API-Management-Center` and calls `/v8/management`. Install it
+only on an engine that answers `/v8/management/config` with 401 or 200, not 404. Clients never call these proxies directly from Claude Code:
 a Fleet router on `127.0.0.1:8319` tries HP, then MSI, then the Mac.
 
 ## Behaviour Fleet relies on
